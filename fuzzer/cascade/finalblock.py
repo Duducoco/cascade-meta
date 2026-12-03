@@ -12,8 +12,25 @@ from cascade.privilegestate import PrivilegeStateEnum
 from rv.asmutil import li_into_reg
 from cascade.cfinstructionclasses import ImmRdInstruction, RegImmInstruction, IntStoreInstruction, FloatStoreInstruction, JALInstruction, SpecialInstruction, CSRRegInstruction
 
-def get_finalblock_max_size():
-    return (10 + 2*MAX_NUM_PICKABLE_REGS + 2*MAX_NUM_PICKABLE_FLOATING_REGS - 1) * 4
+def get_finalblock_max_size(privilege_conformance=False, delegate_user_ecall=False):
+    return (13 + 2*MAX_NUM_PICKABLE_REGS + 2*MAX_NUM_PICKABLE_FLOATING_REGS
+            + 3*privilege_conformance + 3*delegate_user_ecall) * 4
+
+
+def _load_mmio_addr(address, is_design_64bit):
+    if not 0 <= address < 1 << 32:
+        raise ValueError(f"Unsupported MMIO address {address:#x}")
+    upper, lower = li_into_reg(address, False)
+    instructions = [
+        ImmRdInstruction("lui", RDEP_MASK_REGISTER_ID, upper, is_design_64bit),
+        RegImmInstruction("addi", RDEP_MASK_REGISTER_ID, RDEP_MASK_REGISTER_ID, lower, is_design_64bit),
+    ]
+    if is_design_64bit and address >= 0x7ffff800:
+        instructions.extend([
+            RegImmInstruction("slli", RDEP_MASK_REGISTER_ID, RDEP_MASK_REGISTER_ID, 32, True),
+            RegImmInstruction("srli", RDEP_MASK_REGISTER_ID, RDEP_MASK_REGISTER_ID, 32, True),
+        ])
+    return instructions
 
 # We must instantiate it in the end because we must know whether we have the privileges to turn on the FPU.
 # Returns the instruction objects of the tail basic block
@@ -27,10 +44,6 @@ def finalblock(fuzzerstate, design_name: str):
     except:
         raise ValueError(f"Design `{design_name}` does not have the `regdumpaddr` attribute.")
 
-    if DO_ASSERT:
-        assert regdump_addr < 0x80000000, f"For the destination address `{hex(regdump_addr)}`, we will need to manage sign extension, which is not yet implemented here."
-        assert stopsig_addr < 0x80000000, f"For the destination address `{hex(stopsig_addr)}`, we will need to manage sign extension, which is not yet implemented here."
-
     ret = []
     is_design_64bit = not is_design_32bit(design_name)
     design_has_fpu = design_has_float_support(design_name)
@@ -40,20 +53,28 @@ def finalblock(fuzzerstate, design_name: str):
     # Dump registers
     ###
 
-    lui_imm_regdump, addi_imm_regdump = li_into_reg(regdump_addr)
-
     # We re-purpose RDEP_MASK_REGISTER_ID, because we will not need it anymore.
     # Compute the register dump address
-    ret += [
-        ImmRdInstruction("lui", RDEP_MASK_REGISTER_ID, lui_imm_regdump, is_design_64bit),
-        RegImmInstruction("addi", RDEP_MASK_REGISTER_ID, RDEP_MASK_REGISTER_ID, addi_imm_regdump, is_design_64bit)
-    ]
+    ret += _load_mmio_addr(regdump_addr, is_design_64bit)
 
     # Store the register values to the register dump address
     ret.append(SpecialInstruction("fence")) # Hopefully this prevents speculative execution of the stores
     for reg_id in range(1, MAX_NUM_PICKABLE_REGS):
-        ret.append(IntStoreInstruction("sd" if is_design_64bit else "sw", RDEP_MASK_REGISTER_ID, reg_id, 0, -1, is_design_64bit))
+        source_reg = reg_id if reg_id < fuzzerstate.num_pickable_regs else 0
+        ret.append(IntStoreInstruction("sd" if is_design_64bit else "sw", RDEP_MASK_REGISTER_ID, source_reg, 0, -1, is_design_64bit))
         ret.append(SpecialInstruction("fence"))
+
+    privilege_conformance = getattr(fuzzerstate, "privilege_conformance", False)
+    delegate_user_ecall = getattr(fuzzerstate, "delegate_user_ecall", False)
+    cause_csrs = [CSR_IDS.MCAUSE] if privilege_conformance else []
+    if delegate_user_ecall:
+        cause_csrs.append(CSR_IDS.SCAUSE)
+    for csr in cause_csrs:
+        ret.extend([
+            CSRRegInstruction("csrrs", 1, 0, csr),
+            IntStoreInstruction("sd", RDEP_MASK_REGISTER_ID, 1, 0, -1, is_design_64bit),
+            SpecialInstruction("fence"),
+        ])
 
     # Store the floating values as well, if FPU is supported and is (or can be) activated.
     # This relies on fuzzerstate.is_fpu_activated being accurate, else the FP stores would trap.
@@ -74,14 +95,9 @@ def finalblock(fuzzerstate, design_name: str):
     # Stop request
     ###
 
-    lui_imm_stopreq, addi_imm_stopreq = li_into_reg(stopsig_addr)
-
     # We re-purpose RDEP_MASK_REGISTER_ID, because we will not need it anymore.
     # Compute the stop request address
-    ret += [
-        ImmRdInstruction("lui", RDEP_MASK_REGISTER_ID, lui_imm_stopreq, is_design_64bit),
-        RegImmInstruction("addi", RDEP_MASK_REGISTER_ID, RDEP_MASK_REGISTER_ID, addi_imm_stopreq, is_design_64bit)
-    ]
+    ret += _load_mmio_addr(stopsig_addr, is_design_64bit)
 
     # Store the register values to the register dump address
     ret.append(IntStoreInstruction("sd" if is_design_64bit else "sw", RDEP_MASK_REGISTER_ID, 0, 0 & 0xFFFF, -1, is_design_64bit))
@@ -91,7 +107,7 @@ def finalblock(fuzzerstate, design_name: str):
     ret.append(JALInstruction("jal", 0, 0))
 
     if DO_ASSERT:
-        assert len(ret) * 4 <= get_finalblock_max_size(), f"The final block is larger than expected: {len(ret) * 4} > {get_finalblock_max_size()}"
+        assert len(ret) * 4 <= get_finalblock_max_size(privilege_conformance, delegate_user_ecall)
 
     return ret
 

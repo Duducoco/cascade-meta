@@ -152,6 +152,15 @@ def is_ready_to_descend_privileges(fuzzerstate):
 
     if fuzzerstate.privilegestate.privstate == PrivilegeStateEnum.USER:
         return False
+
+    if fuzzerstate.delegate_user_ecall:
+        state = fuzzerstate.privilegestate
+        from_machine = state.privstate == PrivilegeStateEnum.MACHINE
+        epc_populated = state.is_mepc_populated if from_machine else state.is_sepc_populated
+        target = state.curr_mstatus_mpp if from_machine else state.curr_mstatus_spp
+        return epc_populated and state.is_mtvec_populated and (
+            target != PrivilegeStateEnum.USER or state.is_stvec_populated
+        )
     # If the current state is machine, then we can descend privileges only if we can come back.
     # - If we go to supervisor, only if mtvec is required.
     # - If we go to user, we require mtvec, and stvec if all exceptions are delegated.

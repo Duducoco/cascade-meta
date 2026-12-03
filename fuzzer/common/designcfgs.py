@@ -135,6 +135,14 @@ def design_has_pmp(design_name) -> str:
         return False
     return True
 
+
+def design_initializes_machine_csrs(design_name):
+    return get_design_cfg(design_name).get("initialize_machine_csrs", True)
+
+
+def design_allows_random_csrs(design_name):
+    return get_design_cfg(design_name).get("random_csrs", True)
+
 # For Verilator
 # @param design_name: must be one of the keys of the design_repos.json dict.
 # @param dotrace: boolean.

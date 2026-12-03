@@ -4,14 +4,19 @@
 
 # This script is a helper for interacting with spike.
 
-import itertools
 import os
+import re
 import subprocess
 from pathlib import Path
 from params.runparams import DO_ASSERT, PATH_TO_TMP, NO_REMOVE_TMPFILES
 from functools import cache
 
-SPIKE_STARTADDR = 0x80000000
+SPIKE_STARTADDR = int(os.getenv("CASCADE_SPIKE_STARTADDR", "0x80000000"), 0)
+
+
+def _spike_memory_args(startpc):
+    size = os.getenv("CASCADE_SPIKE_MEMORY_BYTES")
+    return () if size is None else (f"-m{startpc:#x}:{int(size, 0):#x}",)
 SPIKE_MEDELEG_MASK = 0xb3ff
 
 ###
@@ -49,6 +54,14 @@ def __get_all_regs_from_spike_out(spike_out: str, is_design_64bit: bool):
             curr_index_in_spikeout = row_start_index + (16+8*int(is_design_64bit))*col_id
             ret[curr_index_in_ret] = int(spike_out[curr_index_in_spikeout:curr_index_in_spikeout+8+8*int(is_design_64bit)].decode('ascii'), base=16)
     return ret
+
+def _get_fp_regs_from_spike_out(spike_out, num_fp_regs, has_fpdouble_support):
+    register_dump = spike_out[spike_out.index(b'zero: 0x'):].splitlines()
+    rows = register_dump[8:8 + num_fp_regs]
+    if len(rows) != num_fp_regs or any(not re.fullmatch(rb'0x[0-9a-fA-F]{32}', row) for row in rows):
+        raise ValueError('Invalid floating-point register dump from Spike')
+    mask = (1 << (64 if has_fpdouble_support else 32)) - 1
+    return [int(row, 16) & mask for row in rows]
 
 # @brief Generate the spike debug command file (as understood by spike --debug-cmd) and returns its path.
 # This command file will prompt the required registers at the required pc locations
@@ -138,6 +151,7 @@ def run_trace_regs_at_pc_locs(identifier_str: str, elfpath: str, rvflags: str, s
         f"--debug-cmd={path_to_debug_file}",
         f"--isa={rvflags}",
         f"--pc={startpc}",
+        *_spike_memory_args(startpc),
         elfpath
     )
 
@@ -150,7 +164,7 @@ def run_trace_regs_at_pc_locs(identifier_str: str, elfpath: str, rvflags: str, s
         del path_to_debug_file
 
     addr_str_splitted = spike_out.split(b"\n")
-    addr_str_splitted = list(filter(lambda s: b'exception' not in s, addr_str_splitted))
+    addr_str_splitted = list(filter(lambda s: b'exception' not in s and b'tval 0x' not in s, addr_str_splitted))
     ret = []
     for dumpreq_id in range(len(regdump_reqs)):
         if addr_str_splitted[dumpreq_id+1][:2] == b'0x':
@@ -166,21 +180,7 @@ def run_trace_regs_at_pc_locs(identifier_str: str, elfpath: str, rvflags: str, s
     # Potentially get the final register values
     if dump_final_reg_vals:
         final_intreg_vals = __get_all_regs_from_spike_out(spike_out, '64' in rvflags)
-        final_fpureg_vals = []
-        # Get the FPU regs
-        if num_fp_regs:
-            # Find the base for the FPU reg dumps
-            for row_id in itertools.count(len(regdump_reqs) + 8):
-                if addr_str_splitted[row_id][:10] == b'0xffffffff':
-                    fp_base_row_addr = row_id
-                    break
-            for fp_reg_id in range(num_fp_regs):
-                final_fpureg_vals.append(int(addr_str_splitted[fp_base_row_addr+fp_reg_id][18+8*int(not has_fpdouble_support):], 16))
-            if dump_freg_format:
-                final_fpureg_archvals = []
-                for fp_reg_id in range(num_fp_regs):
-                    final_fpureg_archvals.append(addr_str_splitted[fp_base_row_addr+num_fp_regs+fp_reg_id])
-                return ret, (final_intreg_vals, final_fpureg_vals, final_fpureg_archvals)
+        final_fpureg_vals = _get_fp_regs_from_spike_out(spike_out, num_fp_regs, has_fpdouble_support) if num_fp_regs else []
         return ret, (final_intreg_vals, final_fpureg_vals)
     else:
         return ret
@@ -199,6 +199,7 @@ def run_trace_all_pcs(identifier_str: str, elfpath: str, rvflags: str, numinstrs
         f"--debug-cmd={path_to_debug_file}",
         f"--isa={rvflags}",
         f"--pc={startpc}",
+        *_spike_memory_args(startpc),
         elfpath
     )
 
@@ -224,17 +225,7 @@ def run_trace_all_pcs(identifier_str: str, elfpath: str, rvflags: str, numinstrs
     # Potentially get the final register values
     if dump_final_reg_vals:
         final_intreg_vals = __get_all_regs_from_spike_out(spike_out, '64' in rvflags)
-        final_fpureg_vals = []
-        if num_fp_regs:
-            # Find the base for the FPU reg dumps
-            for row_id in itertools.count(numinstrs + 8):
-                if addr_str_splitted[row_id][:10] == b'0xffffffff':
-                    fp_base_row_addr = row_id
-                    break
-            else:
-                raise Exception('Parsing went wrong.')
-            for fp_reg_id in range(num_fp_regs):
-                final_fpureg_vals.append(int(addr_str_splitted[fp_base_row_addr+fp_reg_id][18+8*int(not has_fpdouble_support):], 16))
+        final_fpureg_vals = _get_fp_regs_from_spike_out(spike_out, num_fp_regs, has_fpdouble_support) if num_fp_regs else []
         return ret, (final_intreg_vals, final_fpureg_vals)
     else:
         return ret
@@ -276,6 +267,7 @@ def calibrate_spikespeed(numinstrs:int = 10000) -> list:
         f"--debug-cmd={path_to_debug_file}",
         f"--isa={'rv32i'}",
         f"--pc={SPIKE_STARTADDR}",
+        *_spike_memory_args(SPIKE_STARTADDR),
         elfpath
     )
 

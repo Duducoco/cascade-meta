@@ -6,6 +6,7 @@ from params.runparams import DO_ASSERT
 from params.fuzzparams import RELOCATOR_REGISTER_ID, RDEP_MASK_REGISTER_ID, FPU_ENDIS_REGISTER_ID, MIN_NUM_PICKABLE_REGS, MAX_NUM_PICKABLE_REGS, MIN_NUM_PICKABLE_FLOATING_REGS, MAX_NUM_PICKABLE_FLOATING_REGS, MPP_BOTH_ENDIS_REGISTER_ID, MPP_TOP_ENDIS_REGISTER_ID, SPP_ENDIS_REGISTER_ID, MAX_NUM_STORE_LOCATIONS
 from common.designcfgs import is_design_32bit, design_has_float_support, design_has_double_support, design_has_muldiv_support, design_has_atop_support, design_has_misaligned_data_support, get_design_boot_addr, design_has_supervisor_mode, design_has_user_mode, design_has_compressed_support, design_has_pmp
 from common.spike import SPIKE_STARTADDR
+from common.designcfgs import get_design_cfg
 
 from cascade.util import ISAInstrClass, ExceptionCauseVal
 from cascade.memview import MemoryView
@@ -31,6 +32,8 @@ class FuzzerState:
         self.authorize_privileges = authorize_privileges
 
         self.design_name = design_name
+        self.privilege_conformance = authorize_privileges and get_design_cfg(design_name).get("privilege_conformance", False)
+        self.delegate_user_ecall = self.privilege_conformance and get_design_cfg(design_name).get("delegate_user_ecall", False)
         self.design_base_addr = design_base_addr
         self.is_design_64bit = not is_design_32bit(design_name)
         self.design_has_compressed_support     : bool = design_has_compressed_support(design_name)
@@ -198,6 +201,17 @@ class FuzzerState:
             ExceptionCauseVal.ID_LOAD_PAGE_FAULT:              (random.random() + 0.05) * EXCEPTION_OP_TYPE_INITIAL_BOOSTERS[ExceptionCauseVal.ID_LOAD_PAGE_FAULT],
             ExceptionCauseVal.ID_STORE_AMO_PAGE_FAULT:         (random.random() + 0.05) * EXCEPTION_OP_TYPE_INITIAL_BOOSTERS[ExceptionCauseVal.ID_STORE_AMO_PAGE_FAULT]
         }
+
+        if self.privilege_conformance:
+            for instruction_class in (ISAInstrClass.PPFSM, ISAInstrClass.TVECFSM, ISAInstrClass.EPCFSM,
+                                      ISAInstrClass.EXCEPTION, ISAInstrClass.DESCEND_PRV):
+                self.isapickweights[instruction_class] *= 10
+            self.isapickweights[ISAInstrClass.MEDELEG] = 0
+            environment_calls = (ExceptionCauseVal.ID_ENVIRONMENT_CALL_FROM_U_MODE,
+                                 ExceptionCauseVal.ID_ENVIRONMENT_CALL_FROM_S_MODE)
+            for cause in self.exceptionoppickweights:
+                if cause not in environment_calls:
+                    self.exceptionoppickweights[cause] = 0
 
         if self.design_has_fpu:
             # Probability to change rounding mode instead of turning the FPU off

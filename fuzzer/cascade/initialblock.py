@@ -5,8 +5,10 @@
 # This module defines the initial basic block of the program.
 
 from params.runparams import DO_ASSERT
+from common.designcfgs import design_initializes_machine_csrs
 from rv.csrids import CSR_IDS
 from cascade.toleratebugs import is_forbid_vexriscv_csrs
+from cascade.privilegestate import PrivilegeStateEnum
 from cascade.cfinstructionclasses import ImmRdInstruction, RegImmInstruction, R12DInstruction, IntLoadInstruction, FloatLoadInstruction, CSRRegInstruction
 from cascade.randomize.createcfinstr import create_instr
 from cascade.randomize.pickisainstrclass import ISAInstrClass
@@ -29,6 +31,9 @@ def gen_initial_basic_block(fuzzerstate, offset_addr: int, csr_init_rounding_mod
     # Set the relocator register to the correct value
 
     curr_addr = fuzzerstate.curr_bb_start_addr
+    initialize_csrs = design_initializes_machine_csrs(fuzzerstate.design_name) and not (
+        "vexriscv" in fuzzerstate.design_name and is_forbid_vexriscv_csrs()
+    )
 
     lui_imm, addi_imm = li_into_reg(offset_addr, False)
     fuzzerstate.add_instruction(ImmRdInstruction("lui", RELOCATOR_REGISTER_ID, lui_imm, fuzzerstate.is_design_64bit))
@@ -41,10 +46,23 @@ def gen_initial_basic_block(fuzzerstate, offset_addr: int, csr_init_rounding_mod
     if DO_ASSERT:
         assert curr_addr == fuzzerstate.curr_bb_start_addr + len(fuzzerstate.instr_objs_seq[-1]) * 4 # NO_COMPRESSED
 
-    if not ("vexriscv" in fuzzerstate.design_name and is_forbid_vexriscv_csrs()):
-        # Write 0 to medeleg to uniformize across designs. This must be done in initialblock to facilitate the analysis.
+    if fuzzerstate.privilege_conformance:
+        for csr in (CSR_IDS.SATP, CSR_IDS.MIDELEG, CSR_IDS.MCAUSE):
+            fuzzerstate.add_instruction(CSRRegInstruction("csrrw", 0, 0, csr))
+        curr_addr += 12
+    if fuzzerstate.delegate_user_ecall:
+        fuzzerstate.add_instruction(CSRRegInstruction("csrrw", 0, 0, CSR_IDS.SCAUSE))
+        curr_addr += 4
+
+    if initialize_csrs or fuzzerstate.privilege_conformance:
         if fuzzerstate.design_has_supervisor_mode:
-            fuzzerstate.add_instruction(CSRRegInstruction("csrrw", 0, 0, CSR_IDS.MEDELEG))
+            delegation_register = 0
+            if fuzzerstate.delegate_user_ecall:
+                delegation_register = 1
+                fuzzerstate.privilegestate.medeleg_val = 1 << 8
+                fuzzerstate.add_instruction(RegImmInstruction("addi", 1, 0, 1 << 8, fuzzerstate.is_design_64bit))
+                curr_addr += 4
+            fuzzerstate.add_instruction(CSRRegInstruction("csrrw", 0, delegation_register, CSR_IDS.MEDELEG))
             curr_addr += 4
 
         # Write 0 to mtvec and stvec to uniformize across designs. This must be done in initialblock to facilitate the analysis.
@@ -56,7 +74,18 @@ def gen_initial_basic_block(fuzzerstate, offset_addr: int, csr_init_rounding_mod
             curr_addr += 4
 
     # We authorize all accesses through the PMP registers
-    if not ("vexriscv" in fuzzerstate.design_name and is_forbid_vexriscv_csrs()):
+    if fuzzerstate.privilege_conformance:
+        if offset_addr % fuzzerstate.memsize or fuzzerstate.memsize & (fuzzerstate.memsize - 1):
+            raise ValueError("The test memory must be aligned for a NAPOT PMP region")
+        pmp_address = (offset_addr >> 2) | ((fuzzerstate.memsize >> 3) - 1)
+        upper, lower = li_into_reg(pmp_address, False)
+        fuzzerstate.add_instruction(ImmRdInstruction("lui", 1, upper, fuzzerstate.is_design_64bit))
+        fuzzerstate.add_instruction(RegImmInstruction("addi", 1, 1, lower, fuzzerstate.is_design_64bit))
+        fuzzerstate.add_instruction(CSRRegInstruction("csrrw", 0, 1, CSR_IDS.PMPADDR0))
+        fuzzerstate.add_instruction(RegImmInstruction("addi", 1, 0, 31, fuzzerstate.is_design_64bit))
+        fuzzerstate.add_instruction(CSRRegInstruction("csrrw", 0, 1, CSR_IDS.PMPCFG0))
+        curr_addr += 20
+    elif initialize_csrs:
         if fuzzerstate.design_has_pmp:
             # pmpcfg0
             fuzzerstate.add_instruction(RegImmInstruction("addi", 1, 0, 31, fuzzerstate.is_design_64bit))
@@ -76,7 +105,7 @@ def gen_initial_basic_block(fuzzerstate, offset_addr: int, csr_init_rounding_mod
                 curr_addr += 8
 
     # Write random values into the performance monitor CSRs (zeros for now)
-    if not ("vexriscv" in fuzzerstate.design_name and is_forbid_vexriscv_csrs()):
+    if initialize_csrs:
         if fuzzerstate.design_name != 'picorv32':
             fuzzerstate.add_instruction(CSRRegInstruction("csrrw", 0, 0, CSR_IDS.MCYCLE))
             fuzzerstate.add_instruction(CSRRegInstruction("csrrw", 0, 0, CSR_IDS.MINSTRET))
@@ -122,12 +151,15 @@ def gen_initial_basic_block(fuzzerstate, offset_addr: int, csr_init_rounding_mod
         fuzzerstate.add_instruction(CSRRegInstruction("csrrs", 0, MPP_TOP_ENDIS_REGISTER_ID, CSR_IDS.MSTATUS))
         curr_addr += 8 # NO_COMPRESSED
 
-    if not ("vexriscv" in fuzzerstate.design_name and is_forbid_vexriscv_csrs()):
+    if initialize_csrs or fuzzerstate.privilege_conformance:
         if fuzzerstate.design_has_user_mode:
             fuzzerstate.add_instruction(RegImmInstruction("srli", SPP_ENDIS_REGISTER_ID, 1, 5, fuzzerstate.is_design_64bit))
             curr_addr += 4 # NO_COMPRESSED
             # While it is not necesary to set the mpp initially, it is convenient to do so. If we don't, then we should adapt the initial values (typically to None) in privilegestate.py
-            fuzzerstate.add_instruction(CSRRegInstruction("csrrs", 0, SPP_ENDIS_REGISTER_ID, CSR_IDS.MSTATUS))
+            spp_operation = "csrrc" if fuzzerstate.delegate_user_ecall else "csrrs"
+            if fuzzerstate.delegate_user_ecall:
+                fuzzerstate.privilegestate.curr_mstatus_spp = PrivilegeStateEnum.USER
+            fuzzerstate.add_instruction(CSRRegInstruction(spp_operation, 0, SPP_ENDIS_REGISTER_ID, CSR_IDS.MSTATUS))
             curr_addr += 4 # NO_COMPRESSED
 
     # Set the rdep mask to the correct value

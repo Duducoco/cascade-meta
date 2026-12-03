@@ -484,7 +484,7 @@ def gen_random_data_block(fuzzerstate):
 # This must be done early, say, just after generating the first basic block, to 
 # ensure that we have enough space.
 def alloc_final_basic_block(fuzzerstate):
-    lenbytes = get_finalblock_max_size() * 4 # NO_COMPRESSED
+    lenbytes = get_finalblock_max_size(fuzzerstate.privilege_conformance, fuzzerstate.delegate_user_ecall) * 4 # NO_COMPRESSED
     fuzzerstate.final_bb_base_addr = fuzzerstate.memview.gen_random_free_addr(2, lenbytes, 0, fuzzerstate.memsize)
     if DO_ASSERT:
         assert fuzzerstate.final_bb_base_addr is not None, f"Maybe you should create the final basic block earlier in the creation of the test case."
@@ -526,7 +526,9 @@ def pop_last_bbs_to_connect_with_final_block(fuzzerstate):
             range_bits = get_range_bits_per_instrclass(ISAInstrClass.EXCEPTION)
         else:
             raise ValueError(f"Unexpectedly got instruction `{last_instr}`")
-        if fuzzerstate.final_bb_base_addr >= last_cf_instr_base_addr - (1 << range_bits) and fuzzerstate.final_bb_base_addr < last_cf_instr_base_addr + (1 << range_bits):
+        final_privilege = fuzzerstate.saved_priv_fpu_states[-1][0].privstate
+        can_dump_signature = not fuzzerstate.privilege_conformance or final_privilege == PrivilegeStateEnum.MACHINE
+        if can_dump_signature and fuzzerstate.final_bb_base_addr >= last_cf_instr_base_addr - (1 << range_bits) and fuzzerstate.final_bb_base_addr < last_cf_instr_base_addr + (1 << range_bits):
             # The last basic block of the series is a candidate for jumping to the final block.
             # The target address of the last cf instruction will be injected later.
             if popped_at_least_once:
