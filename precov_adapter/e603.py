@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .elf import load_segments
 from .coverage import compile_flags, runtime_flags
-from .native_vcs import command, read_signature
+from .native_vcs import command, read_signature, retirement_monitor, simulation
 
 BOOT_ADDR = 0x80000000
 REG_DUMP_ADDR = 0x800FF000
@@ -60,6 +60,7 @@ def build(workspace: Path, build_dir: Path, *, coverage=False) -> Path:
         "+define+N600_XLEN=64+DISABLE_SV_ASSERTION+FLASH_SIM", "-top", "tb_top", "-top",
         "precov_e603_monitor", f"+incdir+{includes}", "-CC", f"-I{dut / 'vsim'}", "-o", simv,
         *(substitutions.get(source, source) for source in sources), dut / "tb/elf_ini_mem.c", monitor,
+        *retirement_monitor(workspace, "e603"),
     ], work_dir, build_dir / "build.log", 600)
     return simv
 
@@ -74,7 +75,7 @@ def simulate(simv: Path, elf: Path, case_dir: Path, max_cycles: int, *,
         raise ValueError("E603 ELF must start at 0x80000000 and fit below its DDR signature area")
 
     log = case_dir / "run.log"
-    command([simv, *runtime_flags(coverage_dir, coverage_dir is not None, test_name=test_name),
+    simulation([simv, *runtime_flags(coverage_dir, coverage_dir is not None, test_name=test_name),
              *(["+precov_trace_m_traps"] if trace_m_traps else []),
              f"+TESTCASE={elf}", f"+precov_max_cycles={max_cycles}"], case_dir, log, 600)
     return read_signature(log, with_fp=with_fp)

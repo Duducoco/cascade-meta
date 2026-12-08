@@ -4,7 +4,7 @@ from shutil import which
 
 from .elf import load_segments
 from .coverage import compile_flags, runtime_flags
-from .native_vcs import command, read_signature
+from .native_vcs import command, read_signature, retirement_monitor, simulation
 
 
 BOOT_ADDR = 0x80000000
@@ -55,6 +55,7 @@ def build(workspace: Path, build_dir: Path, *, coverage=False) -> Path:
              "+vcs+initreg+random", "+define+PRINTF_COND=0", "-f", str(local_filelist),
              *compile_flags(build_dir, coverage, "PreCovRocketDriver.harness.ldut"),
              str(Path(__file__).with_name("rocket_tb.sv").resolve()),
+             *retirement_monitor(workspace, "rocket"),
              str(workspace / "dv/vcs/rocket/preload_dtm.cc"),
              "-CFLAGS", f"-I{spike_root}/include -I{source / 'src/main/resources/csrc'}", "-LDFLAGS",
              f"-Wl,--whole-archive {spike_root}/lib/libfesvr.a -Wl,--no-whole-archive",
@@ -66,7 +67,7 @@ def simulate(simv: Path, elf: Path, case_dir: Path, max_cycles: int, *,
              coverage_dir=None, test_name="cascade", with_fp=False):
     words = _write_image(elf, case_dir / "program.mem")
     run_log = case_dir / "run.log"
-    command([str(simv), "+permissive", *runtime_flags(coverage_dir, coverage_dir is not None, test_name=test_name),
+    simulation([str(simv), "+permissive", *runtime_flags(coverage_dir, coverage_dir is not None, test_name=test_name),
              "+vcs+initreg+0", "+ntb_random_seed=1",
              "+rocket_image=program.mem", f"+rocket_words={words}",
              f"+max-cycles={max_cycles}", "+permissive-off", str(elf)], case_dir, run_log, 120,

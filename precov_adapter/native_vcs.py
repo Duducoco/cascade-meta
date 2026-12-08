@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import os
 import re
 import subprocess
 from contextlib import contextmanager
@@ -36,6 +37,23 @@ def command(args, cwd: Path, log: Path, timeout: int, env=None) -> None:
         raise RuntimeError(f"VCS wall timeout after {timeout}s. See {log}") from error
     except subprocess.CalledProcessError as error:
         raise RuntimeError(f"VCS exited with status {error.returncode}. See {log}") from error
+
+
+def retirement_monitor(workspace: Path, dut: str) -> list[str]:
+    if os.environ.get("PRECOV_CONVERGENCE") != "1":
+        return []
+    return ["+define+CONVERGENCE_CASCADE", str(workspace / "dv/vcs/retire" / f"{dut}.sv")]
+
+
+def simulation(args, cwd: Path, log: Path, timeout: int, env=None) -> None:
+    if os.environ.get("PRECOV_CONVERGENCE_RUN"):
+        workspace = Path(__file__).resolve().parents[3]
+        limit = int(os.environ.get("PRECOV_SIMV_WALL_SECONDS", "180"))
+        if limit <= 0:
+            raise ValueError("PRECOV_SIMV_WALL_SECONDS must be positive")
+        args = ["python3", workspace / "dv/convergence/receipt.py", "measure", cwd, *args]
+        timeout = limit + 20
+    command(args, cwd, log, timeout, env)
 
 
 def read_signatures(log: Path) -> tuple[list[int], list[int | None]]:

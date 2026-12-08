@@ -51,14 +51,18 @@ def _parameters(seed):
 
 def make_case(target, design, case_dir: Path, isa: str, *, seed=None):
     from cascade.finalblock import finalblock
+    from cascade.genasm import format_instruction
     from params.fuzzparams import MAX_NUM_PICKABLE_REGS
 
     source = case_dir / "isa-test.S"
     assembly = Path(__file__).with_name("isa_test.S").read_text()
     defines, expected_values = _parameters(seed)
     state = SimpleNamespace(num_pickable_regs=MAX_NUM_PICKABLE_REGS)
-    signature = (f"    .word {instruction.gen_bytecode_int(is_spike_resolution=False):#010x}\n"
-                 for instruction in finalblock(state, design))
+    signature = (
+        f"    {line}\n"
+        for instruction in finalblock(state, design)
+        for line in format_instruction(instruction, is_spike_resolution=False)[1]
+    )
     parameters = "".join(f"#define {name} {value}\n" for name, value in defines.items())
     source.write_text(parameters + assembly + "\n" + "".join(signature))
     link = case_dir / "isa-test.ld"

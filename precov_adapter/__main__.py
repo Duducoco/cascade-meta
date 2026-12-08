@@ -1,4 +1,6 @@
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+from hashlib import sha256
 import importlib
 import json
 import lzma
@@ -15,7 +17,7 @@ from .isa_test import ISA_PROFILES, make_case as isa_case
 from .native_vcs import batch_lock
 from .resume import (DELEGATION_RECIPE, INTEGER_RECIPE, ISA_RECIPE, PRIVILEGED_RECIPE, PRIVILEGED_RECIPES,
                      UPSTREAM_RECIPE, archive, completed_case,
-                     executable_hash, find_build, load_batch, write_json)
+                     executable_hash, find_build, load_batch, read_json, write_json)
 
 
 CASCADE = Path(__file__).resolve().parents[1]
@@ -69,6 +71,7 @@ def smoke_case(target, design, run_dir):
     from types import SimpleNamespace
 
     from cascade.finalblock import finalblock
+    from cascade.genasm import format_instruction
     from common.bytestoelf import gen_elf
     from params.fuzzparams import MAX_NUM_PICKABLE_REGS
     from rv.rv32i import rv32i_addi, rv32i_auipc, rv32i_beq, rv32i_lw, rv32i_sw
@@ -84,11 +87,31 @@ def smoke_case(target, design, run_dir):
         rv32i_addi(3, 0, 0),
     ])
     state = SimpleNamespace(num_pickable_regs=MAX_NUM_PICKABLE_REGS)
+    final_instrs = finalblock(state, design)
     program.extend(instruction.gen_bytecode_int(is_spike_resolution=False)
-                   for instruction in finalblock(state, design))
+                   for instruction in final_instrs)
     payload = b"".join(word.to_bytes(4, "little") for word in program).ljust(4096, b"\0")
     elf = run_dir / "smoke.elf"
     gen_elf(payload, target.BOOT_ADDR, target.BOOT_ADDR, elf, target.XLEN == 64)
+    arch = f"rv{target.XLEN}im_zicsr_zifencei"
+    asm_lines = [
+        f'.attribute arch, "{arch}"',
+        '.section .text.init,"ax",@progbits',
+        ".option norvc",
+        ".globl _start",
+        "_start:",
+        *(f"    addi x{register}, x0, {register}" for register in registers),
+        "    auipc x31, 0x0",
+        "    addi x1, x0, -42",
+        "    sw x1, 512(x31)",
+        "    lw x2, 512(x31)",
+        "    beq x1, x2, .L_smoke_done",
+        "    addi x3, x0, 0",
+        ".L_smoke_done:",
+        *(f"    {line}" for instruction in final_instrs
+          for line in format_instruction(instruction, is_spike_resolution=False)[1]),
+    ]
+    (run_dir / "smoke.S").write_text("\n".join(asm_lines) + "\n", encoding="utf-8")
     expected = dict(zip(registers, registers))
     expected[1] = expected[2] = (1 << target.XLEN) - 42
     return elf, expected
@@ -151,6 +174,60 @@ def expected_machine_traps(modes):
             if previous in ("U", "S") and current == "M"]
 
 
+def simulate_and_verify_signature(target, name, elf, run_dir, max_cycles, simv, coverage, test_name, *,
+                                  expected, expected_fp, causes, recipe, trace_m_traps, result):
+    from params.fuzzparams import MAX_NUM_PICKABLE_FLOATING_REGS, MAX_NUM_PICKABLE_REGS
+
+    observed, observed_fp = target.simulate(
+        simv,
+        elf,
+        run_dir,
+        max_cycles,
+        coverage_dir=coverage.build_dir if coverage else None,
+        test_name=test_name,
+        with_fp=True,
+        **({"trace_m_traps": True} if trace_m_traps else {}),
+    )
+    register_count = MAX_NUM_PICKABLE_REGS - 1
+    int_count = register_count + len(causes)
+    if len(observed) != int_count:
+        raise ValueError(f"Expected {int_count} integer signature writes, got {len(observed)}")
+    observed, observed_causes = observed[:register_count], observed[register_count:]
+    mismatches = {
+        f"x{reg}": [expected[reg], observed[reg - 1]]
+        for reg in expected
+        if expected[reg] != observed[reg - 1]
+    }
+    for (csr, expected_cause), observed_cause in zip(causes.items(), observed_causes):
+        if csr == "mcause" and trace_m_traps:
+            result["final_mcause"] = observed_cause
+            observed_traps = target.read_machine_traps(run_dir / "run.log")
+            result["observed_m_traps"] = observed_traps
+            if observed_traps != result["expected_m_traps"]:
+                mismatches["m_traps"] = [result["expected_m_traps"], observed_traps]
+            observed_cause = observed_traps[-1] if observed_traps else 0
+        result[f"observed_{csr}"] = observed_cause
+        if observed_cause != expected_cause:
+            mismatches[csr] = [expected_cause, observed_cause]
+    fp_count = MAX_NUM_PICKABLE_FLOATING_REGS if expected_fp else 0
+    if len(observed_fp) != fp_count:
+        raise ValueError(f"Expected {fp_count} floating-point register writes, got {len(observed_fp)}")
+    if recipe in UPSTREAM_RECIPES:
+        result["observed_fp"] = observed_fp
+        mismatches.update({
+            f"f{reg}": [value, observed_fp[reg]]
+            for reg, value in enumerate(expected_fp)
+            if value != observed_fp[reg]
+        })
+    result.update(observed=observed, mismatches=mismatches, status="fail" if mismatches else "pass")
+    if coverage and not mismatches:
+        try:
+            result["coverage"] = coverage.capture(run_dir, test_name)
+        except (OSError, ValueError, RuntimeError) as error:
+            result.update(status="fail", coverage_error=str(error))
+    return result
+
+
 def run_case(target, name, design, run_dir, seed, max_cycles, smoke, simv, coverage, test_name, *,
              isa_test=False, recipe=INTEGER_RECIPE):
     isa, features = ISA_PROFILES[name]
@@ -169,11 +246,18 @@ def run_case(target, name, design, run_dir, seed, max_cycles, smoke, simv, cover
             design, seed, privileged, privileged and recipe == DELEGATION_RECIPE,
         )
     if elf.parent != run_dir:
+        src_asm = elf.with_suffix(".S")
         elf = elf.rename(run_dir / elf.name)
+        if src_asm.is_file():
+            src_asm.rename(elf.with_suffix(".S"))
+    asm = elf.with_suffix(".S")
     entry, _ = load_segments(elf)
     if entry != target.BOOT_ADDR:
         raise ValueError(f"Unexpected {name} ELF entry {entry:#x}")
     result = {"dut": name, "seed": None if smoke or isa_test else seed, "elf": elf.name, "expected": expected}
+    if asm.is_file():
+        result["asm"] = asm.name
+        result["assembly_sha256"] = sha256(asm.read_bytes()).hexdigest()
     if isa_test:
         result.update(test="isa", isa=isa, features=features)
     elif recipe == ISA_RECIPE:
@@ -190,43 +274,11 @@ def run_case(target, name, design, run_dir, seed, max_cycles, smoke, simv, cover
     if trace_m_traps:
         result["expected_m_traps"] = expected_machine_traps(modes)
     if simv is not None:
-        from params.fuzzparams import MAX_NUM_PICKABLE_FLOATING_REGS, MAX_NUM_PICKABLE_REGS
-
-        observed, observed_fp = target.simulate(simv, elf, run_dir, max_cycles,
-                                                coverage_dir=coverage.build_dir if coverage else None,
-                                                test_name=test_name, with_fp=True,
-                                                **({"trace_m_traps": True} if trace_m_traps else {}))
-        register_count = MAX_NUM_PICKABLE_REGS - 1
-        int_count = register_count + len(causes)
-        if len(observed) != int_count:
-            raise ValueError(f"Expected {int_count} integer signature writes, got {len(observed)}")
-        observed, observed_causes = observed[:register_count], observed[register_count:]
-        mismatches = {f"x{reg}": [expected[reg], observed[reg - 1]] for reg in expected
-                      if expected[reg] != observed[reg - 1]}
-        for (csr, expected_cause), observed_cause in zip(causes.items(), observed_causes):
-            if csr == "mcause" and trace_m_traps:
-                result["final_mcause"] = observed_cause
-                observed_traps = target.read_machine_traps(run_dir / "run.log")
-                result["observed_m_traps"] = observed_traps
-                if observed_traps != result["expected_m_traps"]:
-                    mismatches["m_traps"] = [result["expected_m_traps"], observed_traps]
-                observed_cause = observed_traps[-1] if observed_traps else 0
-            result[f"observed_{csr}"] = observed_cause
-            if observed_cause != expected_cause:
-                mismatches[csr] = [expected_cause, observed_cause]
-        fp_count = MAX_NUM_PICKABLE_FLOATING_REGS if expected_fp else 0
-        if len(observed_fp) != fp_count:
-            raise ValueError(f"Expected {fp_count} floating-point register writes, got {len(observed_fp)}")
-        if recipe in UPSTREAM_RECIPES:
-            result["observed_fp"] = observed_fp
-            mismatches.update({f"f{reg}": [value, observed_fp[reg]] for reg, value in enumerate(expected_fp)
-                               if value != observed_fp[reg]})
-        result.update(observed=observed, mismatches=mismatches, status="fail" if mismatches else "pass")
-        if coverage and not mismatches:
-            try:
-                result["coverage"] = coverage.capture(run_dir, test_name)
-            except (OSError, ValueError, RuntimeError) as error:
-                result.update(status="fail", coverage_error=str(error))
+        simulate_and_verify_signature(
+            target, name, elf, run_dir, max_cycles, simv, coverage, test_name,
+            expected=expected, expected_fp=expected_fp, causes=causes, recipe=recipe,
+            trace_m_traps=trace_m_traps, result=result,
+        )
     write_json(run_dir / "result.json", result)
     if result.get("mismatches"):
         raise ValueError(f"Register mismatches: {result['mismatches']}")
@@ -238,7 +290,7 @@ def run_case(target, name, design, run_dir, seed, max_cycles, smoke, simv, cover
 
 
 def run_dut(workspace, name, output, seeds, max_cycles, smoke, generate_only, collect_coverage, resume=None, *,
-            isa_test=False, recipe=None):
+            isa_test=False, recipe=None, reuse_build_from=None):
     batch_dir = resume or Path(tempfile.mkdtemp(prefix=f"{name}-", dir=output))
     print(f"{name} {batch_dir}", flush=True)
     with batch_lock(batch_dir):
@@ -258,10 +310,12 @@ def run_dut(workspace, name, output, seeds, max_cycles, smoke, generate_only, co
                      simv, coverage, "cascade_isa", isa_test=True)
             return 0
         return run_batch(workspace, name, batch_dir, seeds, max_cycles, smoke, generate_only,
-                         collect_coverage, resuming=resume is not None, recipe=recipe)
+                         collect_coverage, resuming=resume is not None, recipe=recipe,
+                         reuse_build_from=reuse_build_from)
 
 
-def run_batch(workspace, name, batch_dir, seeds, max_cycles, smoke, generate_only, collect_coverage, *, resuming, recipe):
+def run_batch(workspace, name, batch_dir, seeds, max_cycles, smoke, generate_only, collect_coverage, *, resuming,
+              recipe, reuse_build_from=None):
     target = importlib.import_module(f".{name}", __package__)
     build_hash = None
     if resuming:
@@ -282,6 +336,21 @@ def run_batch(workspace, name, batch_dir, seeds, max_cycles, smoke, generate_onl
     simv = None
     checkpoint = batch_dir / "checkpoint.json"
     save_state = multiple and collect_coverage
+    if reuse_build_from is not None:
+        if resuming or not multiple or not collect_coverage or generate_only:
+            raise ValueError("--reuse-build-from requires a new multi-seed coverage batch")
+        previous_checkpoint = read_json(reuse_build_from / "checkpoint.json")
+        if (previous_checkpoint.get("version") != 1 or previous_checkpoint.get("dut") != name or
+                not previous_checkpoint.get("coverage") or previous_checkpoint.get("recipe") != recipe or
+                previous_checkpoint.get("build_dir") != build_name or
+                not previous_checkpoint.get("simv_sha256")):
+            raise ValueError(f"Incompatible saved Cascade build: {reuse_build_from}")
+        previous_build_dir = reuse_build_from / build_name
+        simv, build_hash = find_build(previous_build_dir, previous_checkpoint["simv_sha256"])
+        if simv is None:
+            raise ValueError(f"Saved Cascade build is incomplete: {previous_build_dir}")
+        build_dir.parent.mkdir(parents=True, exist_ok=True)
+        build_dir.symlink_to(previous_build_dir.resolve(), target_is_directory=True)
     if resuming:
         if saved_build_dir != build_name:
             if (saved_build_dir, build_name) != ("vcs", "vcs-trap-trace"):
@@ -299,8 +368,30 @@ def run_batch(workspace, name, batch_dir, seeds, max_cycles, smoke, generate_onl
             state["simv_sha256"] = executable_hash(simv)
             write_json(checkpoint, state)
     coverage = Coverage(workspace, name, build_dir, simv) if collect_coverage else None
+    if reuse_build_from is not None:
+        coverage.validate_layout()
+    measured_run = os.environ.get("PRECOV_CONVERGENCE_RUN")
+    if measured_run:
+        if coverage is None or os.environ.get("PRECOV_CONVERGENCE") != "1":
+            raise ValueError("convergence requires an instrumented coverage batch")
+        sys.path.insert(0, str(workspace / "dv/convergence"))
+        import layout
+        import receipt as receipts
+
+        dut = "VexRiscv" if name == "vexriscv" else name
+        if not coverage.points.exists() and name == "e603":
+            with tempfile.TemporaryDirectory(prefix=".layout-", dir=batch_dir) as temporary:
+                warmup = Path(temporary)
+                test_name = f"layout_{uuid4().hex[:12]}"
+                run_case(target, name, design, warmup, seeds[0], max_cycles, smoke, simv, coverage,
+                         test_name, recipe=recipe)
+        coverage.index()
+        layout.register(Path(os.environ["PRECOV_CONVERGENCE_ROOT"]), "cascade", coverage.points,
+                        Path(measured_run), dut=dut)
     if resuming:
         coverage.validate_layout()
+    if measured_run:
+        receipts.clock(Path(measured_run))
 
     cases = []
     bitmaps = []
@@ -325,6 +416,7 @@ def run_batch(workspace, name, batch_dir, seeds, max_cycles, smoke, generate_onl
                 archive(case_dir)
             test_name = f"{test_name}_retry_{uuid4().hex[:12]}"
         case_dir.mkdir(exist_ok=True)
+        measurement = receipts.start(Path(measured_run).resolve(), case_dir, f"seed-{seed}", seed) if measured_run else None
         try:
             result = run_case(target, name, design, case_dir, seed, max_cycles, smoke, simv, coverage,
                               test_name, recipe=recipe)
@@ -334,6 +426,10 @@ def run_batch(workspace, name, batch_dir, seeds, max_cycles, smoke, generate_onl
             if not (case_dir / "result.json").exists():
                 write_json(case_dir / "result.json", {"dut": name, "seed": seed, "recipe": recipe, **result})
             print(f"{name} seed={seed} FAIL {result['error']}", file=sys.stderr, flush=True)
+        if measurement is not None:
+            bitmap = case_dir / result["coverage"]["bitmap"] if "coverage" in result else None
+            status = receipts.finish(measurement, case_dir, "passed" if result["status"] == "pass" else "failed", bitmap)
+            failed |= status != "passed"
         if "coverage" in result:
             bitmaps.append(case_dir / result["coverage"]["bitmap"])
         cases.append({"seed": seed, "status": result.get("status", "generated"),
@@ -350,6 +446,75 @@ def run_batch(workspace, name, batch_dir, seeds, max_cycles, smoke, generate_onl
                 print(f"{name} coverage merge failed. {error}", file=sys.stderr, flush=True)
         write_json(batch_dir / "batch.json", summary)
     return int(failed)
+
+
+def _emit_asm_worker(task):
+    name, recipe, seed, elf_path, asm_path, overwrite = task
+    if asm_path.is_file() and not overwrite:
+        return "skipped"
+    target = importlib.import_module(f".{name}", __package__)
+    with tempfile.TemporaryDirectory(prefix=f".emit-asm-{name}-") as tmp:
+        design = setup_run(target, Path(tmp), recipe=recipe)
+        import common.designcfgs as dcfg
+        if hasattr(dcfg, "DESIGN_CFGS"):
+            dcfg.DESIGN_CFGS.clear()
+        from cascade.genasm import gen_asm_from_bbs, rehydrate_fuzzerstate_from_elf
+
+        privileged = privilege_profile(target, recipe) == "msu"
+        blocks, instructions = (12, 128) if privileged else (5, 32)
+        if privileged and recipe == DELEGATION_RECIPE:
+            blocks, instructions = 24, 256
+        fuzzerstate, base_addr = rehydrate_fuzzerstate_from_elf(
+            CASE_MEMORY_BYTES,
+            design,
+            seed,
+            blocks,
+            privileged,
+            elf_path,
+            max_num_instructions=instructions,
+        )
+        with tempfile.NamedTemporaryFile(dir=asm_path.parent, prefix=".asm-", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+        try:
+            gen_asm_from_bbs(fuzzerstate, False, "rtl", fuzzerstate.instance_to_str(), base_addr, destination_path=temporary)
+            temporary.replace(asm_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return "written"
+
+
+def emit_asm_for_directory(name, root: Path, *, jobs: int = 1, overwrite: bool = False):
+    tasks = []
+    for result_path in sorted(root.rglob("result.json")):
+        try:
+            record = read_json(result_path)
+        except (OSError, ValueError):
+            continue
+        if record.get("dut") != name or type(record.get("seed")) is not int or not record.get("elf"):
+            continue
+        recipe = record.get("recipe") or INTEGER_RECIPE
+        if recipe == ISA_RECIPE:
+            continue
+        elf_path = result_path.parent / record["elf"]
+        if not elf_path.is_file():
+            continue
+        tasks.append((name, recipe, record["seed"], elf_path, elf_path.with_suffix(".S"), overwrite))
+    if not tasks:
+        print(f"{name} emit-asm: 0 matching cases under {root}", flush=True)
+        return 0
+    written = skipped = 0
+    if jobs <= 1:
+        results = map(_emit_asm_worker, tasks)
+    else:
+        with ProcessPoolExecutor(max_workers=jobs) as executor:
+            results = list(executor.map(_emit_asm_worker, tasks, chunksize=8))
+    for status in results:
+        if status == "written":
+            written += 1
+        else:
+            skipped += 1
+    print(f"{name} emit-asm: written={written} skipped={skipped} total={len(tasks)}", flush=True)
+    return 0
 
 
 def main():
@@ -369,7 +534,30 @@ def main():
     parser.add_argument("--generate-only", action="store_true", help="retain the ELF and reference without launching VCS")
     parser.add_argument("--coverage", action="store_true", help="export a VCS point table and coverage bitmap")
     parser.add_argument("--resume", type=Path, help="continue an existing coverage batch (with all, pass its output parent)")
+    parser.add_argument("--reuse-build-from", type=Path,
+                        help="reuse a compatible instrumented build from a completed batch for a new seed batch")
+    parser.add_argument("--emit-asm", type=Path,
+                        help="backfill canonical .S files from existing Cascade ELFs under this directory without running Spike")
+    parser.add_argument("--overwrite-asm", action="store_true", help="overwrite existing .S files in --emit-asm mode")
+    parser.add_argument("--jobs", type=int, default=1, help="worker processes for --emit-asm")
     args = parser.parse_args()
+    if args.emit_asm is not None:
+        if not args.emit_asm.is_dir():
+            parser.error(f"--emit-asm directory does not exist: {args.emit_asm}")
+        if args.jobs <= 0:
+            parser.error("--jobs must be positive")
+        if args.dut != "all":
+            try:
+                return emit_asm_for_directory(args.dut, args.emit_asm.resolve(), jobs=args.jobs, overwrite=args.overwrite_asm)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+                parser.exit(1, f"{args.dut}: {error}\n")
+        failures = False
+        for name in TARGETS:
+            child = [sys.executable, "-m", __package__, name, "--emit-asm", str(args.emit_asm), "--jobs", str(args.jobs)]
+            if args.overwrite_asm:
+                child.append("--overwrite-asm")
+            failures |= subprocess.run(child).returncode != 0
+        return int(failures)
     seeds = args.seed or []
     recipe = next((value for enabled, value in ((args.upstream_delegation, DELEGATION_RECIPE),
                   (args.upstream_privileged, PRIVILEGED_RECIPE),
@@ -384,17 +572,22 @@ def main():
         parser.error("--smoke runs a single directed test")
     if args.isa_test and (seeds or args.resume):
         parser.error("--isa-test runs one directed case per DUT")
+    if args.reuse_build_from is not None and (args.isa_test or len(seeds) < 2 or not args.coverage):
+        parser.error("--reuse-build-from requires at least two seeds and --coverage")
     if args.resume:
-        if args.generate_only or args.smoke or not args.resume.is_dir():
+        if args.generate_only or args.smoke or args.reuse_build_from or not args.resume.is_dir():
             parser.error("--resume requires an existing coverage batch directory and simulation")
         args.coverage = True
     else:
         args.output.mkdir(parents=True, exist_ok=True)
+    if args.reuse_build_from is not None and (args.dut == "all" or not args.reuse_build_from.is_dir()):
+        parser.error("--reuse-build-from requires one DUT and an existing batch directory")
     if args.dut != "all":
         try:
             return run_dut(args.workspace.resolve(), args.dut, args.output.resolve(), seeds, args.max_cycles,
                            args.smoke, args.generate_only, args.coverage, args.resume.resolve() if args.resume else None,
-                           isa_test=args.isa_test, recipe=recipe)
+                           isa_test=args.isa_test, recipe=recipe,
+                           reuse_build_from=args.reuse_build_from.resolve() if args.reuse_build_from else None)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, EOFError, lzma.LZMAError, subprocess.SubprocessError) as error:
             parser.exit(1, f"{args.dut}: {error}\n")
     resume_dirs = {}

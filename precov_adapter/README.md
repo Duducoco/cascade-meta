@@ -99,3 +99,29 @@ tmp/precov-venv/bin/python -m precov_adapter all --resume tmp/precov/MY-OUTPUT
 ```
 
 `checkpoint.json` 记录原始 seed 列表、周期上限和成功构建的 `simv` 哈希。续跑核对构建及覆盖率点表，跳过已有通过记录和有效位图的 seed。其余 seed 使用同一 `simv` 重试，并使用新的 VDB 测试名。旧运行目录保留为 `seed-<seed>.previous-*`。全部用例通过后重新合并位图。可以用 `--max-cycles` 覆盖保存的周期上限。支持已有 `batch.json` 的旧批次。旧批次若在生成 `batch.json` 前中断，需重复传入原始 `--seed` 值。
+
+## 收敛实验追加 seed 批次
+
+新的 seed 集合不能作为 `--resume` 传给旧 batch，因为 `--resume` 要求 seed 列表与原 checkpoint 完全一致。可以为新增 seed 建立新的 native batch，同时复用旧 batch 中经过哈希校验的 VCS 构建，并把新逐例回执追加到已有收敛目录：
+
+```sh
+PRECOV_CONVERGENCE=1 \
+PRECOV_CONVERGENCE_ROOT=/absolute/path/to/experiment \
+PRECOV_CONVERGENCE_RUN=/absolute/path/to/experiment/runs/rocket/cascade/seed-811 \
+tmp/precov-venv/bin/python -m precov_adapter rocket \
+  --upstream-random --coverage --output /absolute/path/to/new-native-batch \
+  --reuse-build-from /absolute/path/to/old-native-batch \
+  --seed 812000 --seed 812001
+```
+
+`--reuse-build-from` 只接受同 DUT、同生成 recipe、帶 coverage checkpoint 且 VDB 點表有效的 batch。新 native batch 保留獨立輸出；每個新 seed 的收斂回執則由 `PRECOV_CONVERGENCE_RUN` 寫入原 run 的下一個連續序號。每個 DUT 應單獨呼叫一次此入口，並為其提供對應舊 batch 目錄。
+
+## 生成与离线回填 `.S` 汇编
+
+`precov_adapter` 在实时生成用例（`--smoke`、默认整数、`--isa-test`、`--isa-random`、`--upstream-random`、`--upstream-privileged`、`--upstream-delegation`）时，会在每个用例目录内与 `.elf` 同级自动写出同名 `.S` 文件（如 `rtl65536_precov-rocket_811000_5.S`），并在 `result.json` 中记录 `asm` 与 `assembly_sha256`。
+
+对已完成的旧批次目录，无需重跑 Spike，可直接通过 `--emit-asm` 从已有 `.elf` 与 `seed` 逐槽校验并无损回填等价 `.S` 文件（不修改任何既有 `.elf`、`hits.bin`、`result.json` 或回执）：
+
+```sh
+tmp/precov-venv/bin/python -m precov_adapter all --emit-asm /path/to/cascade-runs --jobs 8
+```

@@ -10,6 +10,7 @@ from params.runparams import DO_ASSERT, NO_REMOVE_TMPFILES
 from params.fuzzparams import PROBA_AUTHORIZE_PRIVILEGES
 from cascade.basicblock import gen_basicblocks
 from cascade.fuzzsim import SimulatorEnum, runtest_simulator
+from cascade.genasm import gen_asm_from_bbs
 from cascade.genelf import gen_elf_from_bbs
 from cascade.spikeresolution import spike_resolution
 
@@ -47,6 +48,14 @@ def gen_fuzzerstate_elf_expectedvals(memsize: int, design_name: str, randseed: i
     start = time.time()
     # This is typically quite short
     rtl_elfpath = gen_elf_from_bbs(fuzzerstate, False, 'rtl', fuzzerstate.instance_to_str(), fuzzerstate.design_base_addr)
+    gen_asm_from_bbs(
+        fuzzerstate,
+        False,
+        'rtl',
+        fuzzerstate.instance_to_str(),
+        fuzzerstate.design_base_addr,
+        destination_path=os.path.splitext(rtl_elfpath)[0] + '.S',
+    )
     time_seconds_spent_in_gen_elf = time.time() - start
     return fuzzerstate, rtl_elfpath, expected_regvals, time_seconds_spent_in_gen_bbs, time_seconds_spent_in_spike_resol, time_seconds_spent_in_gen_elf
 

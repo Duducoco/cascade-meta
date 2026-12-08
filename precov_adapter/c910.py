@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .elf import load_segments
 from .coverage import compile_flags, runtime_flags
-from .native_vcs import command, read_signature
+from .native_vcs import command, read_signature, retirement_monitor, simulation
 
 BOOT_ADDR = 0x10000
 REG_DUMP_ADDR = 0x7FF00
@@ -43,7 +43,7 @@ def build(workspace: Path, build_dir: Path, *, coverage=False) -> Path:
         *compile_flags(build_dir, coverage, "tb.x_soc"),
         "-timescale=1ns/100fs", "+define+no_warning+TSMC_NO_WARNING+NO_DUMP",
         "-f", "../logical/filelists/sim.fl", "-top", "tb", "-top", "precov_c910_monitor",
-        "-o", simv, monitor,
+        "-o", simv, monitor, *retirement_monitor(workspace, "c910"),
     ], work_dir, build_dir / "build.log", 600, dict(os.environ, CODE_BASE_PATH=str(dut / "C910_RTL_FACTORY")))
     return simv
 
@@ -52,7 +52,7 @@ def simulate(simv: Path, elf: Path, case_dir: Path, max_cycles: int, *,
              coverage_dir=None, test_name="cascade", with_fp=False):
     _write_patterns(elf, case_dir)
     log = case_dir / "run.log"
-    command([simv, *runtime_flags(coverage_dir, coverage_dir is not None, test_name=test_name),
+    simulation([simv, *runtime_flags(coverage_dir, coverage_dir is not None, test_name=test_name),
              f"+precov_max_cycles={max_cycles}"], case_dir, log, 600)
     return read_signature(log, with_fp=with_fp)
 

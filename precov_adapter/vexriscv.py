@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .elf import load_segments
 from .coverage import compile_flags, runtime_flags
-from .native_vcs import command, read_signature
+from .native_vcs import command, read_signature, retirement_monitor, simulation
 
 
 BOOT_ADDR = 0x80000000
@@ -28,7 +28,8 @@ def _write_memory_image(elf: Path, image: Path) -> None:
 
 
 def build(workspace: Path, build_dir: Path, *, coverage=False) -> Path:
-    rtl = Path(os.environ.get("PRECOV_VEX_RTL", workspace / "VexRiscv/VexRiscv.v")).resolve()
+    rtl = Path(os.environ.get("PRECOV_VEX_RTL") or os.environ.get("GENFULL_RTL")
+               or workspace / "VexRiscv/VexRiscv.v").resolve()
     if not rtl.is_file():
         raise RuntimeError(f"Generate VexRiscv GenFull RTL or set PRECOV_VEX_RTL: {rtl}")
 
@@ -36,6 +37,7 @@ def build(workspace: Path, build_dir: Path, *, coverage=False) -> Path:
     command([os.environ.get("VEX_VCS", "vcs"), "-full64", "-sverilog", "-top", "PreCovVexDriver",
              *compile_flags(build_dir, coverage, "PreCovVexDriver.dut"),
              "+vcs+initreg+random", str(rtl), str(Path(__file__).with_name("vexriscv_tb.sv").resolve()),
+             *retirement_monitor(workspace, "VexRiscv"),
              "-o", str(simv)], build_dir, build_dir / "build.log", 600)
     return simv
 
@@ -45,7 +47,7 @@ def simulate(simv: Path, elf: Path, case_dir: Path, max_cycles: int, *,
     image = case_dir / "program.mem"
     _write_memory_image(elf, image)
     run_log = case_dir / "run.log"
-    command([str(simv), *runtime_flags(coverage_dir, coverage_dir is not None, test_name=test_name),
+    simulation([str(simv), *runtime_flags(coverage_dir, coverage_dir is not None, test_name=test_name),
              f"+image={image}", f"+max-cycles={max_cycles}", "+vcs+initreg+0", "+ntb_random_seed=1"],
             case_dir, run_log, 120)
     return read_signature(run_log, with_fp=with_fp)
